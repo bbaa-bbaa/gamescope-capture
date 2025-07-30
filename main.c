@@ -1,0 +1,45 @@
+
+#include <pthread.h>
+#include <stdio.h>
+
+#include "gamescope-capture.h"
+
+int main(int argc, char *argv[]) {
+	if (capture_init(argc, argv) != 0) {
+		fprintf(stderr, "Failed to initialize capture\n");
+		return -1;
+	}
+	int index = 0;
+	// Keep the main thread alive to allow the capture thread to run
+	while (1) {
+		getchar();
+		struct gamescope_frame frame;
+		printf("Waiting for frame...\n");
+		struct timespec start_ts;
+		clock_gettime(CLOCK_MONOTONIC, &start_ts);
+		if (!capture_frame(&frame)) {
+			printf("Captured frame of size: %zu bytes\n", frame.size);
+			printf("Width: %d, Height: %d\n", frame.width, frame.height);
+			struct timespec end_ts;
+			clock_gettime(CLOCK_MONOTONIC, &end_ts);
+			double elapsed_time =
+				(double)(end_ts.tv_sec - start_ts.tv_sec) + (double)(end_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
+			printf("Elapsed time: %.3f seconds\n", elapsed_time);
+			char filename[256];
+			snprintf(filename, sizeof(filename), "frame_%d.bgrx", index++);
+			FILE *file = fopen(filename, "wb");
+			if (file) {
+				fwrite(frame.data, 1, frame.size, file);
+				fclose(file);
+				printf("Saved frame to %s\n", filename);
+			} else {
+				fprintf(stderr, "Failed to save frame to file\n");
+			}
+			capture_frame_free(&frame);
+		} else {
+			fprintf(stderr, "Failed to capture frame\n");
+		}
+	}
+
+	return 0;
+}

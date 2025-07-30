@@ -1,0 +1,10 @@
+BasedOnStyle: LLVM
+
+ColumnLimit: 120
+
+UseTab: Always
+TabWidth: 2
+IndentWidth: 2
+ContinuationIndentWidth: 2
+
+IndentCaseLabels: true
