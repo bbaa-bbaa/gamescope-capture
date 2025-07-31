@@ -162,19 +162,25 @@ int capture_init(int argc, char *argv[]) {
 	return 0;
 }
 
-static void capture_frame_queue_remove(struct gamescope_frame *frame) {
+static int capture_frame_queue_remove(struct gamescope_frame *frame) {
 	pthread_mutex_lock(&capture_frame_queue_mutex);
-	int i;
-	for (i = 0; i < capture_frame_queue_length; i++) {
+	int idx = -1;
+	for (int i = 0; i < capture_frame_queue_length; i++) {
 		if (capture_frame_queue[i].frame == frame) {
+			idx = i;
 			break;
 		}
 	}
-	for (; i < capture_frame_queue_length - 1; i++) {
+	if (idx < 0) {
+		pthread_mutex_unlock(&capture_frame_queue_mutex);
+		return idx;
+	}
+	for (int i = idx; i < capture_frame_queue_length - 1; i++) {
 		capture_frame_queue[i] = capture_frame_queue[i + 1];
 	}
 	capture_frame_queue_length--;
 	pthread_mutex_unlock(&capture_frame_queue_mutex);
+	return idx;
 }
 
 int capture_frame(struct gamescope_frame *out_frame) {
@@ -211,15 +217,17 @@ int capture_frame(struct gamescope_frame *out_frame) {
 		}
 		if (pthread_cond_timedwait(&cond, &mutex, &timeout_ts) == ETIMEDOUT) {
 			trace("Timed out waiting for frame data\n");
-			capture_frame_queue_remove(buffer->frame);
-			buffer->frame->data = malloc(width * height * 4); // Allocate a default size
-			if (buffer->frame->data == NULL) {
-				trace("Failed to allocate memory for frame data\n");
+			capture_frame_queue_remove(out_frame);
+			if (out_frame->data == NULL) {
+				out_frame->data = malloc(width * height * 4); // Allocate a default size
+				if (out_frame->data == NULL) {
+					trace("Failed to allocate memory for frame data\n");
+				}
+				memset(buffer->frame->data, 0, width * height * 4);
+				out_frame->size = width * height * 4; // Default size
+				out_frame->width = width;
+				out_frame->height = height;
 			}
-			memset(buffer->frame->data, 0, width * height * 4);
-			buffer->frame->size = width * height * 4; // Default size
-			buffer->frame->width = width;
-			buffer->frame->height = height;
 			break;
 		}
 	}
