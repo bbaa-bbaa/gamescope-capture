@@ -8,6 +8,7 @@
 #include <gst/gst.h>
 #include <pthread.h>
 #include <sys/prctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "gamescope-capture.h"
@@ -32,6 +33,19 @@ static pthread_mutex_t capture_frame_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int width = 1280;
 static int height = 720;
+static int trace_enabled = 0;
+static atomic_int frame_index = 0;
+
+static int trace(const char *fmt, ...) {
+	if (!trace_enabled) {
+		return 0;
+	}
+	va_list args;
+	va_start(args, fmt);
+	int ret = vfprintf(stderr, fmt, args);
+	va_end(args);
+	return ret;
+}
 
 static GstFlowReturn receive_frame(GstAppSink *appsink, gpointer user_data) {
 	GstSample *sample = gst_app_sink_pull_sample(appsink);
@@ -54,7 +68,7 @@ static GstFlowReturn receive_frame(GstAppSink *appsink, gpointer user_data) {
 			if (capture_frame_queue[i].frame != NULL && capture_frame_queue[i].frame->data == NULL) {
 				capture_frame_queue[i].frame->data = malloc(map.size);
 				if (capture_frame_queue[i].frame->data == NULL) {
-					fprintf(stderr, "Failed to allocate memory for frame data\n");
+					trace("Failed to allocate memory for frame data\n");
 					break;
 				}
 				capture_frame_queue[i].frame->size = map.size;
@@ -87,7 +101,7 @@ static void capture_thread(void *arg) {
 	GstElement *pipeline =
 		gst_parse_launch("pipewiresrc name=gamescope ! video/x-raw,format=BGRx ! appsink name=sink", &error);
 	if (error) {
-		fprintf(stderr, "Failed to create pipeline: %s\n", error->message);
+		trace("Failed to create pipeline: %s\n", error->message);
 		g_error_free(error);
 		instance.initialized = -1;
 		pthread_mutex_lock(thread_arg->mutex);
@@ -117,7 +131,10 @@ static void capture_thread(void *arg) {
 }
 
 int capture_init(int argc, char *argv[]) {
-
+	char *env = getenv("GAMESCOPE_CAPTURE_TRACE");
+	if (env && strcmp(env, "1") == 0) {
+		trace_enabled = 1;
+	}
 	gst_init(&argc, &argv);
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
@@ -128,7 +145,7 @@ int capture_init(int argc, char *argv[]) {
 		.cond = &cond,
 	};
 	if (pthread_create(&instance.thread, &attr, (void *(*)(void *))capture_thread, &thread_arg) != 0) {
-		fprintf(stderr, "Failed to create capture thread\n");
+		trace("Failed to create capture thread\n");
 		return -1;
 	}
 	pthread_detach(instance.thread);
@@ -136,7 +153,7 @@ int capture_init(int argc, char *argv[]) {
 	while (!instance.initialized) {
 		pthread_cond_wait(&cond, &mutex);
 		if (instance.initialized < 0) {
-			fprintf(stderr, "Capture initialization failed\n");
+			trace("Capture initialization failed\n");
 			pthread_mutex_unlock(&mutex);
 			return -1;
 		}
@@ -162,17 +179,18 @@ static void capture_frame_queue_remove(struct gamescope_frame *frame) {
 
 int capture_frame(struct gamescope_frame *out_frame) {
 	if (capture_frame_queue_length >= sizeof(capture_frame_queue) / sizeof(capture_frame_queue[0])) {
-		fprintf(stderr, "Capture frame queue is full\n");
+		trace("Capture frame queue is full\n");
 		return EBUSY;
 	}
 	if (!instance.initialized) {
-		fprintf(stderr, "Capture system not initialized\n");
+		trace("Capture system not initialized\n");
 		return ENOTCONN;
 	}
 	if (out_frame == NULL) {
-		fprintf(stderr, "Output frame pointer is NULL\n");
+		trace("Output frame pointer is NULL\n");
 		return EINVAL;
 	}
+	struct timespec start_ts;
 	pthread_mutex_lock(&capture_frame_queue_mutex);
 	pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 	pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
@@ -181,22 +199,22 @@ int capture_frame(struct gamescope_frame *out_frame) {
 	buffer->cond = &cond;
 	buffer->frame = out_frame;
 	buffer->frame->data = NULL;
+	clock_gettime(CLOCK_REALTIME, &start_ts);
 	pthread_mutex_unlock(&capture_frame_queue_mutex);
 	pthread_mutex_lock(&mutex);
 	while (buffer->frame->data == NULL) {
-		struct timespec ts;
-		clock_gettime(CLOCK_REALTIME, &ts);
-		ts.tv_nsec += 30000000;
-		if (ts.tv_nsec >= 1000000000) {
-			ts.tv_sec += 1;
-			ts.tv_nsec -= 1000000000;
+		struct timespec timeout_ts = start_ts;
+		timeout_ts.tv_nsec += 30000000;
+		if (timeout_ts.tv_nsec >= 1000000000) {
+			timeout_ts.tv_sec += 1;
+			timeout_ts.tv_nsec -= 1000000000;
 		}
-		if (pthread_cond_timedwait(&cond, &mutex, &ts) == ETIMEDOUT) {
-			fprintf(stderr, "Timed out waiting for frame data\n");
+		if (pthread_cond_timedwait(&cond, &mutex, &timeout_ts) == ETIMEDOUT) {
+			trace("Timed out waiting for frame data\n");
 			capture_frame_queue_remove(buffer->frame);
 			buffer->frame->data = malloc(width * height * 4); // Allocate a default size
 			if (buffer->frame->data == NULL) {
-				fprintf(stderr, "Failed to allocate memory for frame data\n");
+				trace("Failed to allocate memory for frame data\n");
 			}
 			memset(buffer->frame->data, 0, width * height * 4);
 			buffer->frame->size = width * height * 4; // Default size
@@ -206,6 +224,13 @@ int capture_frame(struct gamescope_frame *out_frame) {
 		}
 	}
 	pthread_mutex_unlock(&mutex);
+	if (trace_enabled) {
+		struct timespec end_ts;
+		clock_gettime(CLOCK_REALTIME, &end_ts);
+		double elapsed_ms = (end_ts.tv_sec - start_ts.tv_sec) * 1000.0 + (end_ts.tv_nsec - start_ts.tv_nsec) / 1000000.0;
+		trace("Captured frame #%d: %dx%d (%zd bytes) in %.2f ms\n", atomic_fetch_add(&frame_index, 1), out_frame->width,
+					out_frame->height, out_frame->size, elapsed_ms);
+	}
 	return 0;
 }
 
@@ -221,7 +246,7 @@ void capture_frame_free(struct gamescope_frame *frame) {
 
 int capture_deinit() {
 	if (!instance.initialized) {
-		fprintf(stderr, "Invalid capture instance\n");
+		trace("Invalid capture instance\n");
 		return 0;
 	}
 	g_main_loop_quit(instance.loop);
