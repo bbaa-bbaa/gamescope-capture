@@ -18,7 +18,6 @@
 struct capture_frame_buffer {
 	pthread_mutex_t *mutex;
 	pthread_cond_t *cond;
-	int index;
 	struct gamescope_frame *frame;
 };
 
@@ -76,8 +75,6 @@ static GstFlowReturn receive_frame(GstAppSink *appsink, gpointer user_data) {
 				capture_frame_queue[i].frame->width = width;
 				capture_frame_queue[i].frame->height = height;
 				memcpy(capture_frame_queue[i].frame->data, map.data, map.size);
-				trace("[CaptureThread] Captured frame #%d: %dx%d (%zd bytes), pos:%d\n", capture_frame_queue[i].index, width,
-							height, map.size, i);
 				pthread_mutex_lock(capture_frame_queue[i].mutex);
 				pthread_cond_signal(capture_frame_queue[i].cond);
 				pthread_mutex_unlock(capture_frame_queue[i].mutex);
@@ -168,11 +165,9 @@ int capture_init(int argc, char *argv[]) {
 static int capture_frame_queue_remove(struct gamescope_frame *frame) {
 	pthread_mutex_lock(&capture_frame_queue_mutex);
 	int idx = -1;
-	int findex = 0;
 	for (int i = 0; i < capture_frame_queue_length; i++) {
 		if (capture_frame_queue[i].frame == frame) {
 			idx = i;
-			findex = capture_frame_queue[i].index;
 			break;
 		}
 	}
@@ -185,7 +180,6 @@ static int capture_frame_queue_remove(struct gamescope_frame *frame) {
 		capture_frame_queue[i] = capture_frame_queue[i + 1];
 	}
 	capture_frame_queue_length--;
-	trace("Removed frame #%d from queue, pos: %d\n", findex, idx);
 	pthread_mutex_unlock(&capture_frame_queue_mutex);
 	return idx;
 }
@@ -203,7 +197,7 @@ int capture_frame(struct gamescope_frame *out_frame) {
 		trace("Output frame pointer is NULL\n");
 		return EINVAL;
 	}
-	int findex = atomic_fetch_add(&frame_index, 1);
+	int frame_idx = atomic_fetch_add(&frame_index, 1);
 	struct timespec start_ts;
 	pthread_mutex_lock(&capture_frame_queue_mutex);
 	pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -211,16 +205,16 @@ int capture_frame(struct gamescope_frame *out_frame) {
 	struct capture_frame_buffer *buffer = &capture_frame_queue[capture_frame_queue_length++];
 	buffer->mutex = &mutex;
 	buffer->cond = &cond;
-	buffer->index = findex;
 	buffer->frame = out_frame;
 	buffer->frame->data = NULL;
-	trace("Requesting frame #%d, pos: %d\n", findex, capture_frame_queue_length - 1);
+	trace("Requesting frame #%d, pos: %d\n", frame_idx, capture_frame_queue_length - 1);
 	clock_gettime(CLOCK_REALTIME, &start_ts);
 	pthread_mutex_unlock(&capture_frame_queue_mutex);
 	pthread_mutex_lock(&mutex);
+	int stub_frame;
 	while (buffer->frame->data == NULL) {
 		struct timespec timeout_ts = start_ts;
-		timeout_ts.tv_nsec += 30000000;
+		timeout_ts.tv_nsec += 35000000;
 		if (timeout_ts.tv_nsec >= 1000000000) {
 			timeout_ts.tv_sec += 1;
 			timeout_ts.tv_nsec -= 1000000000;
@@ -228,13 +222,16 @@ int capture_frame(struct gamescope_frame *out_frame) {
 		if (pthread_cond_timedwait(&cond, &mutex, &timeout_ts) == ETIMEDOUT) {
 			pthread_mutex_unlock(&mutex);
 			trace("Timed out waiting for frame data\n");
-			capture_frame_queue_remove(out_frame);
+			if (capture_frame_queue_remove(out_frame) >= 0) {
+				trace("Removed frame #%d from queue\n", frame_idx);
+			}
 			if (out_frame->data == NULL) {
 				out_frame->data = malloc(width * height * 4); // Allocate a default size
 				if (out_frame->data == NULL) {
 					trace("Failed to allocate memory for frame data\n");
 				}
-				memset(buffer->frame->data, 0, width * height * 4);
+				memset(buffer->frame->data, 0, width * height * 4); // fill with zeros, black frame
+				stub_frame = 1;
 				out_frame->size = width * height * 4; // Default size
 				out_frame->width = width;
 				out_frame->height = height;
@@ -249,8 +246,8 @@ exit:
 		struct timespec end_ts;
 		clock_gettime(CLOCK_REALTIME, &end_ts);
 		double elapsed_ms = (end_ts.tv_sec - start_ts.tv_sec) * 1000.0 + (end_ts.tv_nsec - start_ts.tv_nsec) / 1000000.0;
-		trace("Captured frame #%d: %dx%d (%zd bytes) in %.2f ms\n", findex, out_frame->width, out_frame->height,
-					out_frame->size, elapsed_ms);
+		trace("Captured frame #%d: %dx%d (%zd bytes) in %.2f ms %s\n", frame_idx, out_frame->width, out_frame->height,
+					out_frame->size, elapsed_ms, stub_frame ? "[stub black frame]" : "");
 	}
 	return 0;
 }
