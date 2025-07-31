@@ -52,7 +52,7 @@ int capture_init(int argc, char *argv[]);
  *
  * @param out_frame Pointer to a gamescope_frame structure where the captured frame data will be stored
  *
- * @return Size of the captured frame data in bytes, or 0 if capture failed
+ * @return 0 on success, -1 on failure
  *
  * @note This function will block until a frame is available
  * @note The returned frame data must be freed by the caller using free()
