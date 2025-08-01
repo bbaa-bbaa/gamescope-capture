@@ -142,7 +142,6 @@ static GstFlowReturn receive_frame(GstAppSink *appsink, gpointer user_data) {
 				pthread_mutex_lock(capture_frame_queue[i].mutex);
 				pthread_cond_signal(capture_frame_queue[i].cond);
 				pthread_mutex_unlock(capture_frame_queue[i].mutex);
-				break;
 			}
 		}
 		capture_frame_queue_length = 0;
