@@ -12,14 +12,14 @@ int main(int argc, char *argv[]) {
 	int index = 0;
 	// Keep the main thread alive to allow the capture thread to run
 	while (1) {
-		getchar();
-		struct gamescope_frame frame;
+		int c = getchar();
+		struct gamescope_frame *frame;
 		printf("Waiting for frame...\n");
 		struct timespec start_ts;
 		clock_gettime(CLOCK_MONOTONIC, &start_ts);
 		if (!capture_frame(&frame)) {
-			printf("Captured frame of size: %zu bytes\n", frame.size);
-			printf("Width: %d, Height: %d\n", frame.width, frame.height);
+			printf("Captured frame of size: %zu bytes\n", frame->size);
+			printf("Width: %d, Height: %d\n", frame->width, frame->height);
 			struct timespec end_ts;
 			clock_gettime(CLOCK_MONOTONIC, &end_ts);
 			double elapsed_time =
@@ -29,17 +29,21 @@ int main(int argc, char *argv[]) {
 			snprintf(filename, sizeof(filename), "frame_%d.bgrx", index++);
 			FILE *file = fopen(filename, "wb");
 			if (file) {
-				fwrite(frame.data, 1, frame.size, file);
+				fwrite(frame->data, 1, frame->size, file);
 				fclose(file);
 				printf("Saved frame to %s\n", filename);
 			} else {
 				fprintf(stderr, "Failed to save frame to file\n");
 			}
-			capture_frame_free(&frame);
+			capture_frame_unref(frame);
 		} else {
 			fprintf(stderr, "Failed to capture frame\n");
 		}
+		if (c == 'q' || c == 'Q') {
+			break; // Exit on 'q' or 'Q'
+		}
 	}
-
+	capture_deinit();
+	printf("Capture deinitialized\n");
 	return 0;
 }

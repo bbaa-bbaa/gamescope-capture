@@ -17,11 +17,14 @@
 extern "C" {
 #endif
 
+struct gamescope_frame_ref;
+
 struct gamescope_frame {
-	void *data;	 ///< Pointer to the frame data
-	int width;	 ///< Width of the frame in pixels
-	int height;	 ///< Height of the frame in pixels
-	size_t size; ///< Size of the frame data in bytes
+	void *data;											 ///< Pointer to the frame data
+	int width;											 ///< Width of the frame in pixels
+	int height;											 ///< Height of the frame in pixels
+	size_t size;										 ///< Size of the frame data in bytes
+	struct gamescope_frame_ref *ref; ///< frame reference counter
 };
 
 /**
@@ -50,7 +53,7 @@ int capture_init(int argc, char *argv[]);
  * The frame data is allocated dynamically and must be freed by the caller.
  * The frame format is BGRx (Blue-Green-Red with padding byte).
  *
- * @param out_frame Pointer to a gamescope_frame structure where the captured frame data will be stored
+ * @param out_frame Pointer to a gamescope_frame structure that will be filled with the captured frame data
  *
  * @return 0 on success, -1 on failure
  *
@@ -62,14 +65,18 @@ int capture_init(int argc, char *argv[]);
  * @warning The caller must call free() on the returned frame data to avoid memory leaks
  *
  */
-int capture_frame(struct gamescope_frame *out_frame);
+int capture_frame(struct gamescope_frame **out_frame);
 
 /**
- * @brief Free the memory allocated for a captured frame
+ * @brief Free the resources associated with a captured frame
+ *
+ * This function frees the memory allocated for the frame data and resets the frame structure.
+ * It should be called after processing a frame to avoid memory leaks.
+ *
  * @param frame Pointer to the gamescope_frame structure to free
- * @note This function should be called after processing the frame data to release the allocated memory
+ *
  */
-void capture_frame_free(struct gamescope_frame *frame);
+void capture_frame_unref(struct gamescope_frame *frame);
 
 /**
  * @brief Deinitialize the capture system and stop the capture thread
