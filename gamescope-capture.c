@@ -278,7 +278,7 @@ int capture_frame(struct gamescope_frame **out_frame) {
 	clock_gettime(CLOCK_REALTIME, &start_ts);
 	pthread_mutex_unlock(&capture_frame_queue_mutex);
 	pthread_mutex_lock(&mutex);
-	int stub_frame;
+	int stub_frame = 0;
 	while (*out_frame == NULL) {
 		struct timespec timeout_ts = start_ts;
 		timeout_ts.tv_nsec += 35000000;
@@ -334,9 +334,7 @@ exit:
 		double elapsed_ms = (end_ts.tv_sec - start_ts.tv_sec) * 1000.0 + (end_ts.tv_nsec - start_ts.tv_nsec) / 1000000.0;
 		trace("Captured frame #%d: %dx%d (%zd bytes) in %.2f ms %s\n", frame_idx, (*out_frame)->width, (*out_frame)->height,
 					(*out_frame)->size, elapsed_ms,
-					stub_frame == 1		? "(stub latest frame)"
-					: stub_frame == 2 ? "(stub blank frame)"
-														: "");
+					stub_frame == 1 ? "(stub latest frame)" : (stub_frame == 2 ? "(stub blank frame)" : ""));
 	}
 	return 0;
 }
