@@ -5,17 +5,23 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
-
-pkg_check_modules(GSTREAMER REQUIRED gstreamer-1.0)
-include_directories(${GSTREAMER_INCLUDE_DIRS})
-link_directories(${GSTREAMER_LIBRARY_DIRS})
-
-pkg_check_modules(GST_APP REQUIRED gstreamer-app-1.0)
-include_directories(${GST_APP_INCLUDE_DIRS})
-link_directories(${GST_APP_LIBRARY_DIRS})
+pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
+pkg_check_modules(SPA REQUIRED libspa-0.2)
 
 add_library(gamescope-capture STATIC gamescope-capture.c)
-target_link_libraries(gamescope-capture PRIVATE ${GSTREAMER_LIBRARIES} ${GST_APP_LIBRARIES} pthread)
+target_compile_definitions(gamescope-capture PRIVATE
+  -D_GNU_SOURCE
+)
+target_link_libraries(gamescope-capture PRIVATE 
+  ${PIPEWIRE_LIBRARIES}
+  ${SPA_LIBRARIES}
+  pthread
+)
+target_include_directories(gamescope-capture PRIVATE
+  ${PIPEWIRE_INCLUDE_DIRS}
+  ${SPA_INCLUDE_DIRS}
+  ${CMAKE_CURRENT_BINARY_DIR}
+)
 target_include_directories(gamescope-capture PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 if(BUILD_EXAMPLE)

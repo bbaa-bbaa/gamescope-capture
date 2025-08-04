@@ -2,8 +2,8 @@
  * @file capture.h
  * @brief Gamescope capture library header
  *
- * This library provides functionality to capture frames from Gamescope using GStreamer
- * and PipeWire. It creates a background thread that continuously captures frames and
+ * This library provides functionality to capture frames from Gamescope using PipeWire.
+ * It creates a background thread that continuously captures frames and
  * makes them available through a queue-based API.
  */
 
@@ -29,13 +29,9 @@ struct gamescope_frame {
 
 /**
  * @brief Initialize the capture system and start the capture thread
- *
- * This function initializes the GStreamer subsystem and creates a background thread
- * that will continuously capture frames from Gamescope using PipeWire. The thread
- * will run independently and frames can be retrieved using capture_frame().
- *
- * @param argc Number of command line arguments (passed to gst_init)
- * @param argv Array of command line arguments (passed to gst_init)
+
+ * @param argc Number of command line arguments
+ * @param argv Array of command line arguments
  *
  * @return 0 on success, -1 on failure
  *
@@ -62,7 +58,7 @@ int capture_init(int argc, char *argv[]);
  * @note If the capture queue is full, this function will return 0
  * @note Multiple threads can call this function simultaneously
  *
- * @warning The caller must call free() on the returned frame data to avoid memory leaks
+ * @warning The caller must call capture_frame_unref() to free the frame after use
  *
  */
 int capture_frame(struct gamescope_frame **out_frame);
