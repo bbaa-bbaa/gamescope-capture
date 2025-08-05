@@ -28,3 +28,11 @@ if(BUILD_EXAMPLE)
 add_executable(capture main.c)
 target_link_libraries(capture gamescope-capture)
 endif()
+
+if(BUILD_TEST)
+add_executable(test test.c)
+target_link_libraries(test gamescope-capture)
+target_compile_definitions(test PRIVATE
+  -D_GNU_SOURCE
+)
+endif()

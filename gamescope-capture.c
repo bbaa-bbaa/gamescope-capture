@@ -322,6 +322,8 @@ static void *capture_thread(void *arg) {
 	pthread_mutex_unlock(&thread_arg->mutex);
 	trace("Capture thread initialized\n");
 	pw_main_loop_run(instance.loop);
+	trace("Capture thread exiting\n");
+	pw_stream_disconnect(instance.stream);
 	pw_stream_destroy(instance.stream);
 	pw_main_loop_destroy(instance.loop);
 	pw_deinit();
@@ -343,7 +345,6 @@ int capture_init(int argc, char *argv[]) {
 		trace("Failed to create capture thread\n");
 		return -1;
 	}
-	pthread_detach(instance.thread);
 	pthread_mutex_lock(&init_arg.mutex);
 	while (!instance.initialized) {
 		pthread_cond_wait(&init_arg.cond, &init_arg.mutex);
@@ -480,6 +481,7 @@ int capture_deinit() {
 		latest_frame = NULL;
 	}
 	pthread_mutex_unlock(&latest_frame_mutex);
+	pthread_join(instance.thread, NULL);
 	instance.initialized = 0;
 	return 0;
 }
