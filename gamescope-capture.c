@@ -17,6 +17,7 @@
 #include <spa/utils/result.h>
 
 #include "gamescope-capture.h"
+#include "pipewire/loop.h"
 #include "pipewire/main-loop.h"
 #include "pipewire/stream.h"
 
@@ -34,8 +35,19 @@ struct gamescope_frame_ref {
 	atomic_int count;
 };
 
+enum instance_state {
+	INSTANCE_ERROR = -2,
+	INSTANCE_DEINITIALIZING = -1,
+	INSTANCE_UNINITIALIZED = 0,
+	INSTANCE_INITIALIZED = 1,
+};
+static struct capture_thread_arg {
+	int *argc;
+	char ***argv;
+	pthread_cond_t cond;
+} init_arg;
 static struct capture_instance {
-	int initialized;
+	enum instance_state state;
 	struct pw_main_loop *loop;
 	struct pw_stream *stream;
 	struct spa_video_info format;
@@ -44,12 +56,7 @@ static struct capture_instance {
 	pthread_t thread;
 } instance;
 
-enum {
-	SPA_FORMAT_VIDEO_requested_size = 0x70000,
-	SPA_FORMAT_VIDEO_gamescope_focus_appid = 0x70001,
-};
-
-enum { SPA_META_requested_size_scale = 0x70000 };
+static pthread_mutex_t instance_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static struct capture_frame_buffer capture_frame_queue[16];
 static int capture_frame_queue_length = 0;
@@ -124,9 +131,18 @@ static void on_stream_state_changed(void *data, enum pw_stream_state old, enum p
 																		const char *error) {
 	struct capture_instance *instance = (struct capture_instance *)data;
 	trace("Stream state changed from %s to %s\n", pw_stream_state_as_string(old), pw_stream_state_as_string(state));
+	if (state == PW_STREAM_STATE_STREAMING) {
+		pthread_mutex_lock(&instance_mutex);
+		instance->state = INSTANCE_INITIALIZED;
+		pthread_cond_signal(&init_arg.cond);
+		pthread_mutex_unlock(&instance_mutex);
+	}
 	if (error) {
 		trace("Stream error: %s\n", error);
-		capture_deinit();
+		pthread_mutex_lock(&instance_mutex);
+		instance->state = INSTANCE_ERROR;
+		pthread_cond_signal(&init_arg.cond);
+		pthread_mutex_unlock(&instance_mutex);
 	}
 }
 
@@ -148,7 +164,9 @@ static void on_stream_param_changed(void *data, uint32_t id, const struct spa_po
 
 	spa_format_video_raw_parse(param, &instance->format.info.raw);
 
+	pthread_mutex_lock(&instance_mutex);
 	instance->size = instance->format.info.raw.size;
+	pthread_mutex_unlock(&instance_mutex);
 	instance->stride = SPA_ROUND_UP_N(instance->size.width * 4, 4);
 
 	/* a SPA_TYPE_OBJECT_ParamBuffers object defines the acceptable size,
@@ -276,15 +294,8 @@ static void reneg_format(void *data, uint64_t expiration) {
 	pw_stream_update_params(instance->stream, params, n_params);
 }
 
-static struct capture_thread_arg {
-	int *argc;
-	char ***argv;
-	pthread_mutex_t mutex;
-	pthread_cond_t cond;
-} init_arg;
-
 static void *capture_thread(void *arg) {
-	struct capture_thread_arg *thread_arg = (struct capture_thread_arg *)arg;
+	(void)arg;
 	struct pw_properties *props;
 	uint8_t buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
@@ -299,7 +310,7 @@ static void *capture_thread(void *arg) {
 
 	pthread_setname_np(pthread_self(), "capture-thread");
 
-	pw_init(thread_arg->argc, thread_arg->argv);
+	pw_init(init_arg.argc, init_arg.argv);
 	instance.loop = pw_main_loop_new(NULL);
 	pw_loop_add_signal(pw_main_loop_get_loop(instance.loop), SIGINT, pipewire_quit, &instance);
 	pw_loop_add_signal(pw_main_loop_get_loop(instance.loop), SIGTERM, pipewire_quit, &instance);
@@ -316,11 +327,6 @@ static void *capture_thread(void *arg) {
 		trace("Failed to connect stream: %s\n", spa_strerror(res));
 	}
 	pw_loop_add_event(pw_main_loop_get_loop(instance.loop), reneg_format, &instance);
-	pthread_mutex_lock(&thread_arg->mutex);
-	instance.initialized = 1;
-	pthread_cond_signal(&thread_arg->cond);
-	pthread_mutex_unlock(&thread_arg->mutex);
-	trace("Capture thread initialized\n");
 	pw_main_loop_run(instance.loop);
 	trace("Capture thread exiting\n");
 	pw_stream_disconnect(instance.stream);
@@ -338,19 +344,25 @@ int capture_init(int argc, char *argv[]) {
 	pthread_attr_t attr;
 	init_arg.argc = &argc;
 	init_arg.argv = &argv;
-	pthread_mutex_init(&init_arg.mutex, NULL);
 	pthread_cond_init(&init_arg.cond, NULL);
 	pthread_attr_init(&attr);
-	if (pthread_create(&instance.thread, &attr, capture_thread, &init_arg) != 0) {
+	if (pthread_create(&instance.thread, &attr, capture_thread, NULL) != 0) {
 		trace("Failed to create capture thread\n");
 		return -1;
 	}
-	pthread_mutex_lock(&init_arg.mutex);
-	while (!instance.initialized) {
-		pthread_cond_wait(&init_arg.cond, &init_arg.mutex);
+	pthread_mutex_lock(&instance_mutex);
+	while (instance.state == INSTANCE_UNINITIALIZED) {
+		pthread_cond_wait(&init_arg.cond, &instance_mutex);
+		if (instance.state == INSTANCE_ERROR) {
+			trace("Capture thread encountered an error during initialization\n");
+			pthread_mutex_unlock(&instance_mutex);
+			pthread_cond_destroy(&init_arg.cond);
+			pw_main_loop_quit(instance.loop);
+			pthread_join(instance.thread, NULL);
+			return -1;
+		}
 	}
-	pthread_mutex_unlock(&init_arg.mutex);
-	pthread_mutex_destroy(&init_arg.mutex);
+	pthread_mutex_unlock(&instance_mutex);
 	pthread_cond_destroy(&init_arg.cond);
 	return 0;
 }
@@ -378,10 +390,14 @@ static int capture_frame_queue_remove(struct gamescope_frame **frame) {
 }
 
 int capture_frame(struct gamescope_frame **out_frame) {
-	if (!instance.initialized) {
+	pthread_mutex_lock(&instance_mutex);
+	if (instance.state != INSTANCE_INITIALIZED) {
+		int ret = instance.state == INSTANCE_ERROR ? EIO : ENOTCONN;
+		pthread_mutex_unlock(&instance_mutex);
 		trace("Capture system not initialized\n");
-		return ENOTCONN;
+		return ret;
 	}
+	pthread_mutex_unlock(&instance_mutex);
 	if (out_frame == NULL) {
 		trace("Output frame pointer is NULL\n");
 		return EINVAL;
@@ -433,8 +449,10 @@ int capture_frame(struct gamescope_frame **out_frame) {
 					stub_frame = 2;
 					stub_frame_ptr = capture_frame_create();
 					if (stub_frame_ptr) {
+						pthread_mutex_lock(&instance_mutex);
 						int width = instance.size.width > 0 ? instance.size.width : DEFAULT_WIDTH;
 						int height = instance.size.height > 0 ? instance.size.height : DEFAULT_HEIGHT;
+						pthread_mutex_unlock(&instance_mutex);
 						stub_frame_ptr->data = malloc(width * height * 4);
 						if (stub_frame_ptr->data) {
 							memset(stub_frame_ptr->data, 0, width * height * 4);
@@ -469,12 +487,18 @@ exit:
 }
 
 int capture_deinit() {
-	if (!instance.initialized) {
+	pthread_mutex_lock(&instance_mutex);
+	if (instance.state != INSTANCE_INITIALIZED) {
+		pthread_mutex_unlock(&instance_mutex);
 		trace("Invalid capture instance\n");
 		return 0;
 	}
+	instance.state = INSTANCE_DEINITIALIZING;
+	pthread_mutex_unlock(&instance_mutex);
 	pw_main_loop_quit(instance.loop);
+	pthread_mutex_lock(&capture_frame_queue_mutex);
 	capture_frame_queue_length = 0;
+	pthread_mutex_unlock(&capture_frame_queue_mutex);
 	pthread_mutex_lock(&latest_frame_mutex);
 	if (latest_frame) {
 		capture_frame_unref(latest_frame);
@@ -482,6 +506,8 @@ int capture_deinit() {
 	}
 	pthread_mutex_unlock(&latest_frame_mutex);
 	pthread_join(instance.thread, NULL);
-	instance.initialized = 0;
+	pthread_mutex_lock(&instance_mutex);
+	instance.state = INSTANCE_UNINITIALIZED;
+	pthread_mutex_unlock(&instance_mutex);
 	return 0;
 }
