@@ -29,61 +29,72 @@ struct gamescope_frame {
 
 /**
  * @brief Initialize the capture system and start the capture thread
-
- * @param argc Number of command line arguments
- * @param argv Array of command line arguments
+ *
+ * This function initializes the PipeWire connection and starts a background thread
+ * to handle frame capturing. It blocks until the initialization is complete.
+ *
+ * @param argc Number of command line arguments (passed to PipeWire)
+ * @param argv Array of command line arguments (passed to PipeWire)
  *
  * @return 0 on success, -1 on failure
  *
- * @note The created thread is automatically detached
- * @note This function must be called before any calls to capture_frame()
- *
- * @see capture_frame()
+ * @note The created thread is automatically detached.
+ * @note This function must be called before any calls to capture_frame().
  */
 int capture_init(int argc, char *argv[]);
 
 /**
  * @brief Capture a single frame from the video stream
  *
- * This function blocks until a new frame is available from the capture thread.
- * The frame data is allocated dynamically and must be freed by the caller.
- * The frame format is BGRx (Blue-Green-Red with padding byte).
+ * This function requests a frame from the capture thread. It blocks until a frame
+ * is available or a timeout occurs.
  *
- * @param out_frame Pointer to a gamescope_frame structure that will be filled with the captured frame data
+ * If a new frame is not available within the timeout period (approx. 35ms),
+ * this function may return a reference to the latest successfully captured frame
+ * or a blank frame to ensure the caller is not blocked indefinitely.
  *
- * @return 0 on success, -1 on failure
+ * The returned frame data is reference-counted and must be released by the caller
+ * using capture_frame_unref().
  *
- * @note This function will block until a frame is available
- * @note The returned frame data must be freed by the caller using free()
- * @note If the capture queue is full, this function will return 0
- * @note Multiple threads can call this function simultaneously
+ * The frame format is BGRx (Blue-Green-Red with padding byte, 4 bytes per pixel).
  *
- * @warning The caller must call capture_frame_unref() to free the frame after use
+ * @param out_frame Pointer to a gamescope_frame pointer that will be updated to point
+ *                  to the captured frame. Must not be NULL.
  *
+ * @return 0 on success.
+ * @return Positive error code (errno) on failure:
+ *         - EINVAL: out_frame is NULL
+ *         - EIO/ENOTCONN: Capture system not initialized or in error state
+ *         - EBUSY: Capture queue is full
+ *
+ * @note Multiple threads can call this function simultaneously.
+ *
+ * @warning The caller must call capture_frame_unref() to release the frame after use.
  */
 int capture_frame(struct gamescope_frame **out_frame);
 
 /**
- * @brief Free the resources associated with a captured frame
+ * @brief Release a reference to a captured frame
  *
- * This function frees the memory allocated for the frame data and resets the frame structure.
- * It should be called after processing a frame to avoid memory leaks.
+ * This function decrements the reference count of the given frame.
+ * If the reference count reaches zero, the frame data and structure are freed.
  *
- * @param frame Pointer to the gamescope_frame structure to free
- *
+ * @param frame Pointer to the gamescope_frame to release. If NULL, no action is taken.
  */
 void capture_frame_unref(struct gamescope_frame *frame);
 
 /**
  * @brief Deinitialize the capture system and stop the capture thread
  *
- * This function stops the capture thread and cleans up any resources used by the
- * capture system. It should be called before the program exits to ensure proper cleanup.
+ * This function signals the capture thread to stop, waits for it to exit,
+ * and cleans up all resources (PipeWire connection, memory, etc.).
  *
- * @return 0 on success, -1 if the capture system was not initialized
+ * @return 0 on success.
+ * @return EINVAL if the capture system was not initialized.
  *
- * @note This function will block until the capture thread has finished
+ * @note This function blocks until the capture thread has finished.
  * @note After calling this function, no further calls to capture_frame() should be made
+ *       until capture_init() is called again.
  */
 int capture_deinit();
 

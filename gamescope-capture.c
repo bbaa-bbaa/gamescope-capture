@@ -46,6 +46,7 @@ static struct capture_thread_arg {
 	char ***argv;
 	pthread_cond_t cond;
 } init_arg;
+
 static struct capture_instance {
 	enum instance_state state;
 	struct pw_main_loop *loop;
@@ -348,7 +349,7 @@ int capture_init(int argc, char *argv[]) {
 	pthread_attr_init(&attr);
 	if (pthread_create(&instance.thread, &attr, capture_thread, NULL) != 0) {
 		trace("Failed to create capture thread\n");
-		return -1;
+		return EIO;
 	}
 	pthread_mutex_lock(&instance_mutex);
 	while (instance.state == INSTANCE_UNINITIALIZED) {
@@ -359,7 +360,7 @@ int capture_init(int argc, char *argv[]) {
 			pthread_cond_destroy(&init_arg.cond);
 			pw_main_loop_quit(instance.loop);
 			pthread_join(instance.thread, NULL);
-			return -1;
+			return EIO;
 		}
 	}
 	pthread_mutex_unlock(&instance_mutex);
@@ -422,6 +423,7 @@ int capture_frame(struct gamescope_frame **out_frame) {
 	pthread_mutex_unlock(&capture_frame_queue_mutex);
 	pthread_mutex_lock(&mutex);
 	int stub_frame = 0;
+	int timed_out = 0;
 	while (*out_frame == NULL) {
 		struct timespec timeout_ts = start_ts;
 		timeout_ts.tv_nsec += 35000000;
@@ -431,6 +433,7 @@ int capture_frame(struct gamescope_frame **out_frame) {
 		}
 		if (pthread_cond_timedwait(&cond, &mutex, &timeout_ts) == ETIMEDOUT) {
 			pthread_mutex_unlock(&mutex);
+			timed_out = 1;
 			trace("Timed out waiting for frame data\n");
 			if (capture_frame_queue_remove(out_frame) >= 0) {
 				trace("Removed frame #%d from queue\n", frame_idx);
@@ -466,13 +469,13 @@ int capture_frame(struct gamescope_frame **out_frame) {
 					}
 				}
 			}
-
-			goto exit;
 			break;
 		}
 	}
-	pthread_mutex_unlock(&mutex);
-exit:
+
+	if (!timed_out) {
+		pthread_mutex_unlock(&mutex);
+	}
 	pthread_mutex_destroy(&mutex);
 	pthread_cond_destroy(&cond);
 	if (trace_enabled) {
@@ -491,7 +494,7 @@ int capture_deinit() {
 	if (instance.state != INSTANCE_INITIALIZED) {
 		pthread_mutex_unlock(&instance_mutex);
 		trace("Invalid capture instance\n");
-		return 0;
+		return EINVAL;
 	}
 	instance.state = INSTANCE_DEINITIALIZING;
 	pthread_mutex_unlock(&instance_mutex);
