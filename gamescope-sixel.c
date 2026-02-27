@@ -57,7 +57,8 @@ int main(int argc, char *argv[]) {
 
 	// Initialize capture
 	// We pass 0, NULL to avoid PipeWire parsing our arguments
-	if (capture_init(0, NULL) != 0) {
+	gamescope_capture_t *capture = gamescope_capture_new("gamescope");
+	if (capture == NULL) {
 		fprintf(stderr, "Failed to initialize capture\n");
 		return -1;
 	}
@@ -88,7 +89,7 @@ int main(int argc, char *argv[]) {
 			clock_gettime(CLOCK_MONOTONIC, &last_frame_time);
 		}
 
-		if (capture_frame(&frame) == 0) {
+		if (gamescope_capture_frame(capture, &frame) == 0) {
 			// Import pixels
 			// Frame format is BGRx (4 bytes per pixel)
 			// We use "BGRP" map where P is pad.
@@ -97,7 +98,7 @@ int main(int argc, char *argv[]) {
 
 			if (status == MagickFalse) {
 				fprintf(stderr, "Failed to constitute image\n");
-				capture_frame_unref(frame);
+				gamescope_capture_frame_unref(frame);
 				continue;
 			}
 
@@ -171,7 +172,7 @@ int main(int argc, char *argv[]) {
 			// Actually we want to remove the image from the wand stack.
 			ClearMagickWand(wand); // Or MagickRemoveImage(wand);
 
-			capture_frame_unref(frame);
+			gamescope_capture_frame_unref(frame);
 		} else {
 			// No frame available or error, small sleep to avoid busy loop if queue empty
 			usleep(1000);
@@ -179,7 +180,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	printf("\033[?25h"); // Show cursor
-	capture_deinit();
+	gamescope_capture_destory(capture);
 	DestroyMagickWand(wand);
 	MagickWandTerminus();
 

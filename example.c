@@ -5,7 +5,10 @@
 #include "gamescope-capture.h"
 
 int main(int argc, char *argv[]) {
-	if (capture_init(argc, argv) != 0) {
+	(const void)argc;
+	(const void)argv;
+	gamescope_capture_t *capture = gamescope_capture_new("gamescope");
+	if (capture == NULL) {
 		fprintf(stderr, "Failed to initialize capture\n");
 		return -1;
 	}
@@ -17,7 +20,7 @@ int main(int argc, char *argv[]) {
 		printf("Waiting for frame...\n");
 		struct timespec start_ts;
 		clock_gettime(CLOCK_MONOTONIC, &start_ts);
-		if (!capture_frame(&frame)) {
+		if (!gamescope_capture_frame(capture, &frame)) {
 			printf("Captured frame of size: %zu bytes\n", frame->size);
 			printf("Width: %d, Height: %d\n", frame->width, frame->height);
 			struct timespec end_ts;
@@ -35,7 +38,7 @@ int main(int argc, char *argv[]) {
 			} else {
 				fprintf(stderr, "Failed to save frame to file\n");
 			}
-			capture_frame_unref(frame);
+			gamescope_capture_frame_unref(frame);
 		} else {
 			fprintf(stderr, "Failed to capture frame\n");
 		}
@@ -43,7 +46,7 @@ int main(int argc, char *argv[]) {
 			break; // Exit on 'q' or 'Q'
 		}
 	}
-	capture_deinit();
+	gamescope_capture_destory(capture);
 	printf("Capture deinitialized\n");
 	return 0;
 }

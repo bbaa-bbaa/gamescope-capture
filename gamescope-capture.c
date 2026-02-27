@@ -1,6 +1,8 @@
+#include <bits/time.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,15 @@
 #define MAX_BUFFERS 64
 #define DEFAULT_WIDTH 1280
 #define DEFAULT_HEIGHT 720
+#define CAPTURE_QUEUE_MAX 16
+#define INIT_TIMEOUT_MS 5000
+
+typedef enum instance_state {
+	INSTANCE_ERROR = -2,
+	INSTANCE_DEINITIALIZING = -1,
+	INSTANCE_UNINITIALIZED = 0,
+	INSTANCE_INITIALIZED = 1,
+} instance_state_t;
 
 struct capture_frame_buffer {
 	pthread_mutex_t *mutex;
@@ -35,55 +46,58 @@ struct gamescope_frame_ref {
 	atomic_int count;
 };
 
-enum instance_state {
-	INSTANCE_ERROR = -2,
-	INSTANCE_DEINITIALIZING = -1,
-	INSTANCE_UNINITIALIZED = 0,
-	INSTANCE_INITIALIZED = 1,
-};
-static struct capture_thread_arg {
-	int *argc;
-	char ***argv;
-	pthread_cond_t cond;
-} init_arg;
-
-static struct capture_instance {
-	enum instance_state state;
+struct gamescope_capture {
+	instance_state_t state;
 	struct pw_main_loop *loop;
 	struct pw_stream *stream;
 	struct spa_video_info format;
 	int32_t stride;
 	struct spa_rectangle size;
 	pthread_t thread;
-} instance;
+	int thread_created;
 
-static pthread_mutex_t instance_mutex = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_t mutex;
+	pthread_cond_t init_cond;
 
-static struct capture_frame_buffer capture_frame_queue[16];
-static int capture_frame_queue_length = 0;
-static pthread_mutex_t capture_frame_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+	struct capture_frame_buffer capture_frame_queue[CAPTURE_QUEUE_MAX];
+	int capture_frame_queue_length;
+	pthread_mutex_t capture_frame_queue_mutex;
 
-static int trace_enabled = 0;
-static atomic_int frame_index = 0;
+	int trace_enabled;
+	atomic_int frame_index;
 
-static struct gamescope_frame *latest_frame = NULL;
-static pthread_mutex_t latest_frame_mutex = PTHREAD_MUTEX_INITIALIZER;
+	struct gamescope_frame *latest_frame;
+	pthread_mutex_t latest_frame_mutex;
 
-static int trace(const char *fmt, ...) {
-	if (!trace_enabled) {
+	char *pw_target_object;
+};
+
+static int trace(gamescope_capture_t *capture, const char *fmt, ...) {
+	if (!capture || !capture->trace_enabled) {
 		return 0;
 	}
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	struct tm tm;
+	localtime_r(&ts.tv_sec, &tm);
+	char prefix[64];
+	int prefix_len = snprintf(prefix, sizeof(prefix), "[gamescope-capture %02d:%02d:%02d.%06ld] ", tm.tm_hour, tm.tm_min,
+														tm.tm_sec, ts.tv_nsec / 1000);
+	char buffer[1024];
 	va_list args;
 	va_start(args, fmt);
-	int ret = vfprintf(stderr, fmt, args);
+	int trace_len = vsnprintf(buffer, sizeof(buffer), fmt, args);
 	va_end(args);
-	return ret;
+	fwrite(prefix, 1, prefix_len, stderr);
+	fwrite(buffer, 1, trace_len, stderr);
+	fputc('\n', stderr);
+	fflush(stderr);
+	return trace_len;
 }
 
 static struct gamescope_frame *capture_frame_create(void) {
 	struct gamescope_frame *frame = malloc(sizeof(struct gamescope_frame));
 	if (frame == NULL) {
-		trace("Failed to allocate memory for gamescope_frame\n");
 		return NULL;
 	}
 	frame->data = NULL;
@@ -92,7 +106,6 @@ static struct gamescope_frame *capture_frame_create(void) {
 	frame->size = 0;
 	frame->ref = malloc(sizeof(struct gamescope_frame_ref));
 	if (frame->ref == NULL) {
-		trace("Failed to allocate memory for gamescope_frame_ref\n");
 		free(frame);
 		return NULL;
 	}
@@ -108,7 +121,7 @@ static struct gamescope_frame *capture_frame_ref(struct gamescope_frame *frame) 
 	return frame;
 }
 
-void capture_frame_unref(struct gamescope_frame *frame) {
+void gamescope_capture_frame_unref(struct gamescope_frame *frame) {
 	if (frame == NULL || frame->ref == NULL) {
 		return;
 	}
@@ -121,35 +134,45 @@ void capture_frame_unref(struct gamescope_frame *frame) {
 	}
 }
 
+static void set_state_and_signal(gamescope_capture_t *capture, instance_state_t state) {
+	pthread_mutex_lock(&capture->mutex);
+	capture->state = state;
+	pthread_cond_signal(&capture->init_cond);
+	pthread_mutex_unlock(&capture->mutex);
+}
+
 static void pipewire_quit(void *data, int signal_number) {
-	struct capture_instance *instance = (struct capture_instance *)data;
-	if (instance->loop) {
-		capture_deinit();
+	(void)signal_number;
+	gamescope_capture_t *capture = (gamescope_capture_t *)data;
+	pthread_mutex_lock(&capture->mutex);
+	if (capture->loop) {
+		pw_main_loop_quit(capture->loop);
 	}
+	pthread_mutex_unlock(&capture->mutex);
 }
 
 static void on_stream_state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
 																		const char *error) {
-	struct capture_instance *instance = (struct capture_instance *)data;
-	trace("Stream state changed from %s to %s\n", pw_stream_state_as_string(old), pw_stream_state_as_string(state));
-	if (state == PW_STREAM_STATE_STREAMING) {
-		pthread_mutex_lock(&instance_mutex);
-		instance->state = INSTANCE_INITIALIZED;
-		pthread_cond_signal(&init_arg.cond);
-		pthread_mutex_unlock(&instance_mutex);
-	}
+	gamescope_capture_t *capture = (gamescope_capture_t *)data;
+	trace(capture, "Stream state changed from %s to %s", pw_stream_state_as_string(old),
+				pw_stream_state_as_string(state));
+
 	if (error) {
-		trace("Stream error: %s\n", error);
-		pthread_mutex_lock(&instance_mutex);
-		instance->state = INSTANCE_ERROR;
-		pthread_cond_signal(&init_arg.cond);
-		pthread_mutex_unlock(&instance_mutex);
+		trace(capture, "Stream error: %s", error);
+		set_state_and_signal(capture, INSTANCE_ERROR);
+		return;
+	}
+
+	if (state == PW_STREAM_STATE_STREAMING) {
+		set_state_and_signal(capture, INSTANCE_INITIALIZED);
+	} else if (state == PW_STREAM_STATE_PAUSED) {
+		// set_state_and_signal(capture, INSTANCE_UNINITIALIZED);
 	}
 }
 
 static void on_stream_param_changed(void *data, uint32_t id, const struct spa_pod *param) {
-	struct capture_instance *instance = (struct capture_instance *)data;
-	struct pw_stream *stream = instance->stream;
+	gamescope_capture_t *capture = (gamescope_capture_t *)data;
+	struct pw_stream *stream = capture->stream;
 	uint8_t params_buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(params_buffer, sizeof(params_buffer));
 	const struct spa_pod *params[1];
@@ -157,34 +180,32 @@ static void on_stream_param_changed(void *data, uint32_t id, const struct spa_po
 	if (param == NULL || id != SPA_PARAM_Format)
 		return;
 
-	if (spa_format_parse(param, &instance->format.media_type, &instance->format.media_subtype) < 0)
+	if (spa_format_parse(param, &capture->format.media_type, &capture->format.media_subtype) < 0)
 		return;
 
-	if (instance->format.media_type != SPA_MEDIA_TYPE_video || instance->format.media_subtype != SPA_MEDIA_SUBTYPE_raw)
+	if (capture->format.media_type != SPA_MEDIA_TYPE_video || capture->format.media_subtype != SPA_MEDIA_SUBTYPE_raw)
 		return;
 
-	spa_format_video_raw_parse(param, &instance->format.info.raw);
+	spa_format_video_raw_parse(param, &capture->format.info.raw);
 
-	pthread_mutex_lock(&instance_mutex);
-	instance->size = instance->format.info.raw.size;
-	pthread_mutex_unlock(&instance_mutex);
-	instance->stride = SPA_ROUND_UP_N(instance->size.width * 4, 4);
+	pthread_mutex_lock(&capture->mutex);
+	capture->size = capture->format.info.raw.size;
+	pthread_mutex_unlock(&capture->mutex);
+	capture->stride = SPA_ROUND_UP_N(capture->size.width * 4, 4);
 
-	/* a SPA_TYPE_OBJECT_ParamBuffers object defines the acceptable size,
-	 * number, stride etc of the buffers */
 	params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
 		&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
 		SPA_POD_CHOICE_RANGE_Int(8, 2, MAX_BUFFERS), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1), SPA_PARAM_BUFFERS_size,
-		SPA_POD_Int(instance->stride * instance->size.height), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(instance->stride),
+		SPA_POD_Int(capture->stride * capture->size.height), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(capture->stride),
 		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd)));
-	trace("Stream parameters changed: %dx%d, stride: %d\n", instance->size.width, instance->size.height,
-				instance->stride);
+	trace(capture, "Stream parameters changed: %dx%d, stride: %d", capture->size.width, capture->size.height,
+				capture->stride);
 	pw_stream_update_params(stream, params, 1);
 }
 
 static void on_process(void *data) {
-	struct capture_instance *instance = (struct capture_instance *)data;
-	struct pw_stream *stream = instance->stream;
+	gamescope_capture_t *capture = (gamescope_capture_t *)data;
+	struct pw_stream *stream = capture->stream;
 	struct pw_buffer *b;
 	struct spa_buffer *buf;
 
@@ -198,7 +219,7 @@ static void on_process(void *data) {
 		b = t;
 	}
 	if (b == NULL) {
-		trace("out of buffers\n");
+		trace(capture, "out of buffers");
 		return;
 	}
 
@@ -214,33 +235,33 @@ static void on_process(void *data) {
 					}
 					frame->data = malloc(d->chunk->size);
 					if (!frame->data) {
-						trace("Failed to allocate memory for frame data\n");
-						capture_frame_unref(frame);
+						trace(capture, "Failed to allocate memory for frame data");
+						gamescope_capture_frame_unref(frame);
 						break;
 					}
 					memcpy(frame->data, d->data + d->chunk->offset, d->chunk->size);
 					frame->size = d->chunk->size;
-					frame->width = instance->size.width;
-					frame->height = instance->size.height;
+					frame->width = capture->size.width;
+					frame->height = capture->size.height;
 					pw_stream_queue_buffer(stream, b);
-					pthread_mutex_lock(&latest_frame_mutex);
-					if (latest_frame) {
-						capture_frame_unref(latest_frame);
+					pthread_mutex_lock(&capture->latest_frame_mutex);
+					if (capture->latest_frame) {
+						gamescope_capture_frame_unref(capture->latest_frame);
 					}
-					latest_frame = capture_frame_ref(frame);
-					pthread_mutex_unlock(&latest_frame_mutex);
-					pthread_mutex_lock(&capture_frame_queue_mutex);
-					for (int i = 0; i < capture_frame_queue_length; i++) {
-						if (capture_frame_queue[i].frame != NULL && *capture_frame_queue[i].frame == NULL) {
-							pthread_mutex_lock(capture_frame_queue[i].mutex);
-							*capture_frame_queue[i].frame = capture_frame_ref(frame);
-							pthread_cond_signal(capture_frame_queue[i].cond);
-							pthread_mutex_unlock(capture_frame_queue[i].mutex);
+					capture->latest_frame = capture_frame_ref(frame);
+					pthread_mutex_unlock(&capture->latest_frame_mutex);
+					pthread_mutex_lock(&capture->capture_frame_queue_mutex);
+					for (int q = 0; q < capture->capture_frame_queue_length; q++) {
+						if (capture->capture_frame_queue[q].frame != NULL && *capture->capture_frame_queue[q].frame == NULL) {
+							pthread_mutex_lock(capture->capture_frame_queue[q].mutex);
+							*capture->capture_frame_queue[q].frame = capture_frame_ref(frame);
+							pthread_cond_signal(capture->capture_frame_queue[q].cond);
+							pthread_mutex_unlock(capture->capture_frame_queue[q].mutex);
 						}
 					}
-					capture_frame_queue_length = 0;
-					pthread_mutex_unlock(&capture_frame_queue_mutex);
-					capture_frame_unref(frame);
+					capture->capture_frame_queue_length = 0;
+					pthread_mutex_unlock(&capture->capture_frame_queue_mutex);
+					gamescope_capture_frame_unref(frame);
 					return;
 				}
 			}
@@ -249,17 +270,16 @@ static void on_process(void *data) {
 	}
 }
 
-static struct spa_pod *build_format(struct capture_instance *interface, struct spa_pod_builder *b,
+static struct spa_pod *build_format(gamescope_capture_t *capture, struct spa_pod_builder *b,
 																		enum spa_video_format format) {
+	(void)capture;
 	struct spa_pod_frame f[3];
-	int i, c;
 
 	spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
 	spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), 0);
 	spa_pod_builder_add(b, SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
 	spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(format), 0);
-	// spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
-	// spa_pod_builder_long(b, DRM_FORMAT_MOD_LINEAR);
+
 	struct spa_rectangle default_size = SPA_RECTANGLE(DEFAULT_WIDTH, DEFAULT_HEIGHT);
 	struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
 	struct spa_rectangle max_size = SPA_RECTANGLE(65535, 65535);
@@ -274,29 +294,30 @@ static struct spa_pod *build_format(struct capture_instance *interface, struct s
 	return (struct spa_pod *)spa_pod_builder_pop(b, &f[0]);
 }
 
-static int build_formats(struct capture_instance *interface, struct spa_pod_builder *b, const struct spa_pod **params) {
+static int build_formats(gamescope_capture_t *capture, struct spa_pod_builder *b, const struct spa_pod **params) {
 	int n_params = 0;
-	params[n_params++] = build_format(interface, b, SPA_VIDEO_FORMAT_BGRx);
+	params[n_params++] = build_format(capture, b, SPA_VIDEO_FORMAT_BGRx);
 	return n_params;
 }
 
 static void reneg_format(void *data, uint64_t expiration) {
-	struct capture_instance *instance = (struct capture_instance *)data;
+	(void)expiration;
+	gamescope_capture_t *capture = (gamescope_capture_t *)data;
 	uint8_t buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 	const struct spa_pod *params[2];
 	uint32_t n_params;
 
-	if (instance->format.info.raw.format == 0)
+	if (capture->format.info.raw.format == 0)
 		return;
 
-	n_params = build_formats(data, &b, params);
+	n_params = build_formats(capture, &b, params);
 
-	pw_stream_update_params(instance->stream, params, n_params);
+	pw_stream_update_params(capture->stream, params, n_params);
 }
 
 static void *capture_thread(void *arg) {
-	(void)arg;
+	gamescope_capture_t *capture = (gamescope_capture_t *)arg;
 	struct pw_properties *props;
 	uint8_t buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
@@ -311,140 +332,260 @@ static void *capture_thread(void *arg) {
 
 	pthread_setname_np(pthread_self(), "capture-thread");
 
-	pw_init(init_arg.argc, init_arg.argv);
-	instance.loop = pw_main_loop_new(NULL);
-	pw_loop_add_signal(pw_main_loop_get_loop(instance.loop), SIGINT, pipewire_quit, &instance);
-	pw_loop_add_signal(pw_main_loop_get_loop(instance.loop), SIGTERM, pipewire_quit, &instance);
+	int argc = 0;
+	char **argv = NULL;
+	pw_init(&argc, &argv);
+	pthread_mutex_lock(&capture->mutex);
+	capture->loop = pw_main_loop_new(NULL);
+	struct pw_main_loop *loop = capture->loop;
+	pthread_mutex_unlock(&capture->mutex);
+	if (!loop) {
+		trace(capture, "Failed to create PipeWire main loop");
+		set_state_and_signal(capture, INSTANCE_ERROR);
+		pw_deinit();
+		return NULL;
+	}
+
+	pw_loop_add_signal(pw_main_loop_get_loop(loop), SIGINT, pipewire_quit, capture);
+	pw_loop_add_signal(pw_main_loop_get_loop(loop), SIGTERM, pipewire_quit, capture);
 	props =
 		pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Camera", NULL);
-	pw_properties_set(props, PW_KEY_TARGET_OBJECT, "gamescope");
-	instance.stream =
-		pw_stream_new_simple(pw_main_loop_get_loop(instance.loop), "gamescope-capture", props, &stream_events, &instance);
-	n_params = build_formats(&instance, &b, params);
-	if ((res = pw_stream_connect(instance.stream, PW_DIRECTION_INPUT, PW_ID_ANY,
-															 PW_STREAM_FLAG_AUTOCONNECT |	 /* try to automatically connect this stream */
-																 PW_STREAM_FLAG_MAP_BUFFERS, /* mmap the buffer data for us */
-															 params, n_params)) < 0) {
-		trace("Failed to connect stream: %s\n", spa_strerror(res));
+	if (!props) {
+		trace(capture, "Failed to create PipeWire properties");
+		set_state_and_signal(capture, INSTANCE_ERROR);
+		pw_main_loop_destroy(loop);
+		pthread_mutex_lock(&capture->mutex);
+		if (capture->loop == loop) {
+			capture->loop = NULL;
+		}
+		pthread_mutex_unlock(&capture->mutex);
+		pw_deinit();
+		return NULL;
 	}
-	pw_loop_add_event(pw_main_loop_get_loop(instance.loop), reneg_format, &instance);
-	pw_main_loop_run(instance.loop);
-	trace("Capture thread exiting\n");
-	pw_stream_disconnect(instance.stream);
-	pw_stream_destroy(instance.stream);
-	pw_main_loop_destroy(instance.loop);
+
+	pw_properties_set(props, PW_KEY_TARGET_OBJECT, capture->pw_target_object ? capture->pw_target_object : "gamescope");
+	capture->stream =
+		pw_stream_new_simple(pw_main_loop_get_loop(loop), "gamescope-capture", props, &stream_events, capture);
+	if (!capture->stream) {
+		trace(capture, "Failed to create PipeWire stream");
+		set_state_and_signal(capture, INSTANCE_ERROR);
+		pw_main_loop_destroy(loop);
+		pthread_mutex_lock(&capture->mutex);
+		if (capture->loop == loop) {
+			capture->loop = NULL;
+		}
+		pthread_mutex_unlock(&capture->mutex);
+		pw_deinit();
+		return NULL;
+	}
+
+	n_params = build_formats(capture, &b, params);
+	if ((res = pw_stream_connect(capture->stream, PW_DIRECTION_INPUT, PW_ID_ANY,
+															 PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, n_params)) < 0) {
+		trace(capture, "Failed to connect stream: %s", spa_strerror(res));
+		set_state_and_signal(capture, INSTANCE_ERROR);
+		pw_stream_destroy(capture->stream);
+		capture->stream = NULL;
+		pw_main_loop_destroy(loop);
+		pthread_mutex_lock(&capture->mutex);
+		if (capture->loop == loop) {
+			capture->loop = NULL;
+		}
+		pthread_mutex_unlock(&capture->mutex);
+		pw_deinit();
+		return NULL;
+	}
+
+	pw_loop_add_event(pw_main_loop_get_loop(loop), reneg_format, capture);
+	pw_main_loop_run(loop);
+	trace(capture, "Capture thread exiting");
+
+	if (capture->stream) {
+		pw_stream_disconnect(capture->stream);
+		pw_stream_destroy(capture->stream);
+		capture->stream = NULL;
+	}
+	if (loop) {
+		pw_main_loop_destroy(loop);
+		pthread_mutex_lock(&capture->mutex);
+		if (capture->loop == loop) {
+			capture->loop = NULL;
+		}
+		pthread_mutex_unlock(&capture->mutex);
+	}
 	pw_deinit();
 	return NULL;
 }
 
-int capture_init(int argc, char *argv[]) {
-	char *env = getenv("GAMESCOPE_CAPTURE_TRACE");
-	if (env && strcmp(env, "1") == 0) {
-		trace_enabled = 1;
+static void ts_add_ns(struct timespec *ts, long long ns) {
+	ts->tv_sec += ns / 1000000000;
+	ts->tv_nsec += ns % 1000000000;
+	if (ts->tv_nsec >= 1000000000) {
+		ts->tv_sec += 1;
+		ts->tv_nsec -= 1000000000;
 	}
-	pthread_attr_t attr;
-	init_arg.argc = &argc;
-	init_arg.argv = &argv;
-	pthread_cond_init(&init_arg.cond, NULL);
-	pthread_attr_init(&attr);
-	if (pthread_create(&instance.thread, &attr, capture_thread, NULL) != 0) {
-		trace("Failed to create capture thread\n");
-		return EIO;
-	}
-	pthread_mutex_lock(&instance_mutex);
-	while (instance.state == INSTANCE_UNINITIALIZED) {
-		pthread_cond_wait(&init_arg.cond, &instance_mutex);
-		if (instance.state == INSTANCE_ERROR) {
-			trace("Capture thread encountered an error during initialization\n");
-			pthread_mutex_unlock(&instance_mutex);
-			pthread_cond_destroy(&init_arg.cond);
-			pw_main_loop_quit(instance.loop);
-			pthread_join(instance.thread, NULL);
-			return EIO;
-		}
-	}
-	pthread_mutex_unlock(&instance_mutex);
-	pthread_cond_destroy(&init_arg.cond);
-	return 0;
 }
 
-static int capture_frame_queue_remove(struct gamescope_frame **frame) {
-	pthread_mutex_lock(&capture_frame_queue_mutex);
+gamescope_capture_t *gamescope_capture_new(const char *pw_target_object) {
+	if (!pw_target_object || pw_target_object[0] == '\0') {
+		return NULL;
+	}
+
+	gamescope_capture_t *capture = calloc(1, sizeof(gamescope_capture_t));
+	if (!capture) {
+		return NULL;
+	}
+
+	capture->state = INSTANCE_UNINITIALIZED;
+	capture->pw_target_object = strdup(pw_target_object);
+	capture->trace_enabled = 0;
+	atomic_init(&capture->frame_index, 0);
+
+	char *env = getenv("GAMESCOPE_CAPTURE_TRACE");
+	if (env && strcmp(env, "1") == 0) {
+		capture->trace_enabled = 1;
+	}
+
+	pthread_mutex_init(&capture->mutex, NULL);
+	pthread_cond_init(&capture->init_cond, NULL);
+	pthread_mutex_init(&capture->capture_frame_queue_mutex, NULL);
+	pthread_mutex_init(&capture->latest_frame_mutex, NULL);
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	if (pthread_create(&capture->thread, &attr, capture_thread, capture) != 0) {
+		trace(capture, "Failed to create capture thread");
+		pthread_attr_destroy(&attr);
+		pthread_mutex_destroy(&capture->latest_frame_mutex);
+		pthread_mutex_destroy(&capture->capture_frame_queue_mutex);
+		pthread_cond_destroy(&capture->init_cond);
+		pthread_mutex_destroy(&capture->mutex);
+		free(capture->pw_target_object);
+		free(capture);
+		return NULL;
+	}
+	pthread_attr_destroy(&attr);
+	capture->thread_created = 1;
+
+	pthread_mutex_lock(&capture->mutex);
+	while (capture->state == INSTANCE_UNINITIALIZED) {
+		struct timespec timeout_ts;
+		clock_gettime(CLOCK_REALTIME, &timeout_ts);
+		ts_add_ns(&timeout_ts, INIT_TIMEOUT_MS * 1000000LL);
+		int wait_ret = pthread_cond_timedwait(&capture->init_cond, &capture->mutex, &timeout_ts);
+		if (wait_ret == ETIMEDOUT) {
+			trace(capture, "Capture init timed out");
+			capture->state = INSTANCE_ERROR;
+			if (capture->loop) {
+				pw_main_loop_quit(capture->loop);
+			}
+			pthread_mutex_unlock(&capture->mutex);
+			pthread_join(capture->thread, NULL);
+			pthread_mutex_destroy(&capture->latest_frame_mutex);
+			pthread_mutex_destroy(&capture->capture_frame_queue_mutex);
+			pthread_cond_destroy(&capture->init_cond);
+			pthread_mutex_destroy(&capture->mutex);
+			free(capture->pw_target_object);
+			free(capture);
+			return NULL;
+		}
+		if (capture->state == INSTANCE_ERROR) {
+			trace(capture, "Capture thread encountered an error during initialization");
+			pthread_mutex_unlock(&capture->mutex);
+			if (capture->loop) {
+				pw_main_loop_quit(capture->loop);
+			}
+			pthread_join(capture->thread, NULL);
+			pthread_mutex_destroy(&capture->latest_frame_mutex);
+			pthread_mutex_destroy(&capture->capture_frame_queue_mutex);
+			pthread_cond_destroy(&capture->init_cond);
+			pthread_mutex_destroy(&capture->mutex);
+			free(capture->pw_target_object);
+			free(capture);
+			return NULL;
+		}
+	}
+	pthread_mutex_unlock(&capture->mutex);
+	return capture;
+}
+
+static int capture_frame_queue_remove(gamescope_capture_t *capture, struct gamescope_frame **frame) {
+	pthread_mutex_lock(&capture->capture_frame_queue_mutex);
 	int idx = -1;
-	for (int i = 0; i < capture_frame_queue_length; i++) {
-		if (capture_frame_queue[i].frame == frame) {
+	for (int i = 0; i < capture->capture_frame_queue_length; i++) {
+		if (capture->capture_frame_queue[i].frame == frame) {
 			idx = i;
 			break;
 		}
 	}
 	if (idx < 0) {
-		trace("Frame not found in queue\n");
-		pthread_mutex_unlock(&capture_frame_queue_mutex);
+		trace(capture, "Frame not found in queue");
+		pthread_mutex_unlock(&capture->capture_frame_queue_mutex);
 		return idx;
 	}
-	for (int i = idx; i < capture_frame_queue_length - 1; i++) {
-		capture_frame_queue[i] = capture_frame_queue[i + 1];
+	for (int i = idx; i < capture->capture_frame_queue_length - 1; i++) {
+		capture->capture_frame_queue[i] = capture->capture_frame_queue[i + 1];
 	}
-	capture_frame_queue_length--;
-	pthread_mutex_unlock(&capture_frame_queue_mutex);
+	capture->capture_frame_queue_length--;
+	pthread_mutex_unlock(&capture->capture_frame_queue_mutex);
 	return idx;
 }
 
-int capture_frame(struct gamescope_frame **out_frame) {
-	pthread_mutex_lock(&instance_mutex);
-	if (instance.state != INSTANCE_INITIALIZED) {
-		int ret = instance.state == INSTANCE_ERROR ? EIO : ENOTCONN;
-		pthread_mutex_unlock(&instance_mutex);
-		trace("Capture system not initialized\n");
-		return ret;
-	}
-	pthread_mutex_unlock(&instance_mutex);
-	if (out_frame == NULL) {
-		trace("Output frame pointer is NULL\n");
+int gamescope_capture_frame(gamescope_capture_t *capture, struct gamescope_frame **out_frame) {
+	if (!capture) {
 		return EINVAL;
 	}
-	pthread_mutex_lock(&capture_frame_queue_mutex);
-	int frame_idx = atomic_fetch_add(&frame_index, 1);
+
+	pthread_mutex_lock(&capture->mutex);
+	if (capture->state != INSTANCE_INITIALIZED) {
+		int ret = capture->state == INSTANCE_ERROR ? EIO : ENOTCONN;
+		pthread_mutex_unlock(&capture->mutex);
+		trace(capture, "Capture system not initialized");
+		return ret;
+	}
+	pthread_mutex_unlock(&capture->mutex);
+	if (out_frame == NULL) {
+		trace(capture, "Output frame pointer is NULL");
+		return EINVAL;
+	}
+	pthread_mutex_lock(&capture->capture_frame_queue_mutex);
+	int frame_idx = atomic_fetch_add(&capture->frame_index, 1);
 	struct timespec start_ts;
-	if (capture_frame_queue_length >= sizeof(capture_frame_queue) / sizeof(capture_frame_queue[0])) {
-		pthread_mutex_unlock(&capture_frame_queue_mutex);
-		trace("Capture frame queue is full\n");
+	if (capture->capture_frame_queue_length >= CAPTURE_QUEUE_MAX) {
+		pthread_mutex_unlock(&capture->capture_frame_queue_mutex);
+		trace(capture, "Capture frame queue is full");
 		return EBUSY;
 	}
 	pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 	pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-	struct capture_frame_buffer *buffer = &capture_frame_queue[capture_frame_queue_length++];
+	struct capture_frame_buffer *buffer = &capture->capture_frame_queue[capture->capture_frame_queue_length++];
 	buffer->mutex = &mutex;
 	buffer->cond = &cond;
 	*out_frame = NULL;
 	buffer->frame = out_frame;
-	trace("Requesting frame #%d, pos: %d\n", frame_idx, capture_frame_queue_length - 1);
+	trace(capture, "Requesting frame #%d, pos: %d", frame_idx, capture->capture_frame_queue_length - 1);
 	clock_gettime(CLOCK_REALTIME, &start_ts);
-	pthread_mutex_unlock(&capture_frame_queue_mutex);
+	pthread_mutex_unlock(&capture->capture_frame_queue_mutex);
 	pthread_mutex_lock(&mutex);
 	int stub_frame = 0;
 	int timed_out = 0;
 	while (*out_frame == NULL) {
 		struct timespec timeout_ts = start_ts;
-		timeout_ts.tv_nsec += 35000000;
-		if (timeout_ts.tv_nsec >= 1000000000) {
-			timeout_ts.tv_sec += 1;
-			timeout_ts.tv_nsec -= 1000000000;
-		}
+		ts_add_ns(&timeout_ts, 35 * 1000000LL);
 		if (pthread_cond_timedwait(&cond, &mutex, &timeout_ts) == ETIMEDOUT) {
 			pthread_mutex_unlock(&mutex);
 			timed_out = 1;
-			trace("Timed out waiting for frame data\n");
-			if (capture_frame_queue_remove(out_frame) >= 0) {
-				trace("Removed frame #%d from queue\n", frame_idx);
+			trace(capture, "Timed out waiting for frame data");
+			if (capture_frame_queue_remove(capture, out_frame) >= 0) {
+				trace(capture, "Removed frame #%d from queue", frame_idx);
 			}
 			if (*out_frame == NULL) {
 				struct gamescope_frame *stub_frame_ptr = NULL;
-				pthread_mutex_lock(&latest_frame_mutex);
-				if (latest_frame) {
-					stub_frame_ptr = capture_frame_ref(latest_frame);
+				pthread_mutex_lock(&capture->latest_frame_mutex);
+				if (capture->latest_frame) {
+					stub_frame_ptr = capture_frame_ref(capture->latest_frame);
 				}
-				pthread_mutex_unlock(&latest_frame_mutex);
+				pthread_mutex_unlock(&capture->latest_frame_mutex);
 				if (stub_frame_ptr) {
 					stub_frame = 1;
 					*out_frame = stub_frame_ptr;
@@ -452,10 +593,10 @@ int capture_frame(struct gamescope_frame **out_frame) {
 					stub_frame = 2;
 					stub_frame_ptr = capture_frame_create();
 					if (stub_frame_ptr) {
-						pthread_mutex_lock(&instance_mutex);
-						int width = instance.size.width > 0 ? instance.size.width : DEFAULT_WIDTH;
-						int height = instance.size.height > 0 ? instance.size.height : DEFAULT_HEIGHT;
-						pthread_mutex_unlock(&instance_mutex);
+						pthread_mutex_lock(&capture->mutex);
+						int width = capture->size.width > 0 ? capture->size.width : DEFAULT_WIDTH;
+						int height = capture->size.height > 0 ? capture->size.height : DEFAULT_HEIGHT;
+						pthread_mutex_unlock(&capture->mutex);
 						stub_frame_ptr->data = malloc(width * height * 4);
 						if (stub_frame_ptr->data) {
 							memset(stub_frame_ptr->data, 0, width * height * 4);
@@ -464,7 +605,7 @@ int capture_frame(struct gamescope_frame **out_frame) {
 							stub_frame_ptr->height = height;
 							*out_frame = stub_frame_ptr;
 						} else {
-							capture_frame_unref(stub_frame_ptr);
+							gamescope_capture_frame_unref(stub_frame_ptr);
 						}
 					}
 				}
@@ -478,39 +619,56 @@ int capture_frame(struct gamescope_frame **out_frame) {
 	}
 	pthread_mutex_destroy(&mutex);
 	pthread_cond_destroy(&cond);
-	if (trace_enabled) {
+	if (capture->trace_enabled) {
 		struct timespec end_ts;
 		clock_gettime(CLOCK_REALTIME, &end_ts);
 		double elapsed_ms = (end_ts.tv_sec - start_ts.tv_sec) * 1000.0 + (end_ts.tv_nsec - start_ts.tv_nsec) / 1000000.0;
-		trace("Captured frame #%d: %dx%d (%zd bytes) in %.2f ms %s\n", frame_idx, (*out_frame)->width, (*out_frame)->height,
-					(*out_frame)->size, elapsed_ms,
+		trace(capture, "Captured frame #%d: %dx%d (%zd bytes) in %.2f ms %s", frame_idx, (*out_frame)->width,
+					(*out_frame)->height, (*out_frame)->size, elapsed_ms,
 					stub_frame == 1 ? "(stub latest frame)" : (stub_frame == 2 ? "(stub blank frame)" : ""));
 	}
 	return 0;
 }
 
-int capture_deinit() {
-	pthread_mutex_lock(&instance_mutex);
-	if (instance.state != INSTANCE_INITIALIZED) {
-		pthread_mutex_unlock(&instance_mutex);
-		trace("Invalid capture instance\n");
-		return EINVAL;
+int gamescope_capture_destory(gamescope_capture_t *capture) {
+	if (!capture) {
+		return 0;
 	}
-	instance.state = INSTANCE_DEINITIALIZING;
-	pthread_mutex_unlock(&instance_mutex);
-	pw_main_loop_quit(instance.loop);
-	pthread_mutex_lock(&capture_frame_queue_mutex);
-	capture_frame_queue_length = 0;
-	pthread_mutex_unlock(&capture_frame_queue_mutex);
-	pthread_mutex_lock(&latest_frame_mutex);
-	if (latest_frame) {
-		capture_frame_unref(latest_frame);
-		latest_frame = NULL;
+
+	pthread_mutex_lock(&capture->mutex);
+	if (capture->state == INSTANCE_DEINITIALIZING) {
+		pthread_mutex_unlock(&capture->mutex);
+		return 0;
 	}
-	pthread_mutex_unlock(&latest_frame_mutex);
-	pthread_join(instance.thread, NULL);
-	pthread_mutex_lock(&instance_mutex);
-	instance.state = INSTANCE_UNINITIALIZED;
-	pthread_mutex_unlock(&instance_mutex);
+	capture->state = INSTANCE_DEINITIALIZING;
+	pthread_mutex_unlock(&capture->mutex);
+
+	if (capture->loop) {
+		pw_main_loop_quit(capture->loop);
+	}
+
+	pthread_mutex_lock(&capture->capture_frame_queue_mutex);
+	capture->capture_frame_queue_length = 0;
+	pthread_mutex_unlock(&capture->capture_frame_queue_mutex);
+
+	pthread_mutex_lock(&capture->latest_frame_mutex);
+	if (capture->latest_frame) {
+		gamescope_capture_frame_unref(capture->latest_frame);
+		capture->latest_frame = NULL;
+	}
+	pthread_mutex_unlock(&capture->latest_frame_mutex);
+
+	if (capture->thread_created) {
+		pthread_join(capture->thread, NULL);
+		capture->thread_created = 0;
+	}
+
+	pthread_mutex_destroy(&capture->latest_frame_mutex);
+	pthread_mutex_destroy(&capture->capture_frame_queue_mutex);
+	pthread_cond_destroy(&capture->init_cond);
+	pthread_mutex_destroy(&capture->mutex);
+
+	free(capture->pw_target_object);
+	free(capture);
 	return 0;
 }

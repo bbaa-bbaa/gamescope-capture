@@ -1,5 +1,5 @@
 /**
- * @file capture.h
+ * @file gamescope-capture.h
  * @brief Gamescope capture library header
  *
  * This library provides functionality to capture frames from Gamescope using PipeWire.
@@ -17,6 +17,8 @@
 extern "C" {
 #endif
 
+typedef struct gamescope_capture gamescope_capture_t;
+
 struct gamescope_frame_ref;
 
 struct gamescope_frame {
@@ -28,20 +30,17 @@ struct gamescope_frame {
 };
 
 /**
- * @brief Initialize the capture system and start the capture thread
+ * @brief Initialize a capture instance and start its capture thread
+ * @param pw_target_object PipeWire target object name, defaults to "gamescope" when NULL/empty
  *
- * This function initializes the PipeWire connection and starts a background thread
- * to handle frame capturing. It blocks until the initialization is complete.
+ * @return capture handle on success, NULL on failure
  *
- * @param argc Number of command line arguments (passed to PipeWire)
- * @param argv Array of command line arguments (passed to PipeWire)
+ * @note The created thread is automatically detached
+ * @note This function must be called before any calls to gamescope_capture_frame()
  *
- * @return 0 on success, -1 on failure
- *
- * @note The created thread is automatically detached.
- * @note This function must be called before any calls to capture_frame().
+ * @see gamescope_capture_frame()
  */
-int capture_init(int argc, char *argv[]);
+gamescope_capture_t *gamescope_capture_new(const char *pw_target_object);
 
 /**
  * @brief Capture a single frame from the video stream
@@ -54,12 +53,14 @@ int capture_init(int argc, char *argv[]);
  * or a blank frame to ensure the caller is not blocked indefinitely.
  *
  * The returned frame data is reference-counted and must be released by the caller
- * using capture_frame_unref().
+ * using gamescope_capture_frame_unref().
  *
  * The frame format is BGRx (Blue-Green-Red with padding byte, 4 bytes per pixel).
  *
  * @param out_frame Pointer to a gamescope_frame pointer that will be updated to point
  *                  to the captured frame. Must not be NULL.
+ *
+ * @warning The caller must call gamescope_capture_frame_unref() to free the frame after use
  *
  * @return 0 on success.
  * @return Positive error code (errno) on failure:
@@ -69,9 +70,9 @@ int capture_init(int argc, char *argv[]);
  *
  * @note Multiple threads can call this function simultaneously.
  *
- * @warning The caller must call capture_frame_unref() to release the frame after use.
+ * @warning The caller must call gamescope_capture_frame_unref() to release the frame after use.
  */
-int capture_frame(struct gamescope_frame **out_frame);
+int gamescope_capture_frame(gamescope_capture_t *capture, struct gamescope_frame **out_frame);
 
 /**
  * @brief Release a reference to a captured frame
@@ -81,7 +82,7 @@ int capture_frame(struct gamescope_frame **out_frame);
  *
  * @param frame Pointer to the gamescope_frame to release. If NULL, no action is taken.
  */
-void capture_frame_unref(struct gamescope_frame *frame);
+void gamescope_capture_frame_unref(struct gamescope_frame *frame);
 
 /**
  * @brief Deinitialize the capture system and stop the capture thread
@@ -92,11 +93,10 @@ void capture_frame_unref(struct gamescope_frame *frame);
  * @return 0 on success.
  * @return EINVAL if the capture system was not initialized.
  *
- * @note This function blocks until the capture thread has finished.
- * @note After calling this function, no further calls to capture_frame() should be made
- *       until capture_init() is called again.
+ * @note This function will block until the capture thread has finished
+ * @note After calling this function, no further calls to gamescope_capture_frame() should be made
  */
-int capture_deinit();
+int gamescope_capture_destory(gamescope_capture_t *capture);
 
 #ifdef __cplusplus
 }
