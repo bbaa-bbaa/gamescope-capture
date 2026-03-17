@@ -266,8 +266,8 @@ static void on_process(void *data) {
 				}
 			}
 		}
-		pw_stream_queue_buffer(stream, b);
 	}
+	pw_stream_queue_buffer(stream, b);
 }
 
 static struct spa_pod *build_format(gamescope_capture_t *capture, struct spa_pod_builder *b,

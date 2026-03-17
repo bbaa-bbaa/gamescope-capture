@@ -5,6 +5,7 @@
 #include <MagickWand/MagickWand.h>
 #include <getopt.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,28 @@
 #include <unistd.h>
 
 #define BILLION 1000000000L
+
+static volatile sig_atomic_t g_exit_requested = 0;
+
+static void handle_termination_signal(int signal_number) {
+	(void)signal_number;
+	g_exit_requested = 1;
+}
+
+static int install_signal_handlers(void) {
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = handle_termination_signal;
+	sigemptyset(&sa.sa_mask);
+
+	if (sigaction(SIGINT, &sa, NULL) != 0) {
+		return -1;
+	}
+	if (sigaction(SIGTERM, &sa, NULL) != 0) {
+		return -1;
+	}
+	return 0;
+}
 
 static void print_usage(const char *prog_name) {
 	fprintf(stderr, "Usage: %s [options]\n", prog_name);
@@ -51,6 +74,11 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
+	if (install_signal_handlers() != 0) {
+		fprintf(stderr, "Failed to install signal handlers\n");
+		return 1;
+	}
+
 	// Initialize MagickWand
 	MagickWandGenesis();
 	MagickWand *wand = NewMagickWand();
@@ -68,7 +96,7 @@ int main(int argc, char *argv[]) {
 
 	printf("\033[?25l"); // Hide cursor
 
-	while (1) {
+	while (!g_exit_requested) {
 		struct gamescope_frame *frame;
 
 		// FPS Limiting
@@ -175,6 +203,9 @@ int main(int argc, char *argv[]) {
 			gamescope_capture_frame_unref(frame);
 		} else {
 			// No frame available or error, small sleep to avoid busy loop if queue empty
+			if (g_exit_requested) {
+				break;
+			}
 			usleep(1000);
 		}
 	}
